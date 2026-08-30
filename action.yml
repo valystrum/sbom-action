@@ -1,0 +1,173 @@
+name: "Valystrum SBOM"
+description: "Generate a CycloneDX SBOM with the official CycloneDX tooling and ingest it into Valystrum."
+author: "Valystrum"
+
+branding:
+  icon: package
+  color: blue
+
+inputs:
+  ingest-url:
+    description: "Valystrum SBOM ingest URL, e.g. https://app.valystrum.io/api/v1/<org>/sbom/ingest"
+    required: true
+  ingest-secret:
+    description: "Org CI secret (cs_wh_…) from POST /api/v1/<org>/pipeline/config. The same secret the IaC pipeline action uses. Store it as a repository secret."
+    required: true
+  path:
+    description: "Directory to scan for manifests."
+    default: "."
+  ecosystem:
+    description: "'auto' to detect from manifests, or a space-separated subset of: npm python go maven"
+    default: "auto"
+  source:
+    description: "Label the components are grouped under in the Valystrum SBOM inventory. Defaults to the repository name."
+    default: ""
+
+outputs:
+  sbom-path:
+    description: "Path to the CycloneDX JSON document that was uploaded."
+    value: ${{ steps.generate.outputs.sbom-path }}
+  components:
+    description: "Number of components Valystrum ingested."
+    value: ${{ steps.upload.outputs.components }}
+
+runs:
+  using: composite
+  steps:
+    - id: generate
+      name: Generate CycloneDX SBOM
+      shell: bash
+      env:
+        SCAN_PATH: ${{ inputs.path }}
+        ECOSYSTEM: ${{ inputs.ecosystem }}
+      run: |
+        set -euo pipefail
+        cd "$SCAN_PATH"
+
+        OUT_DIR="$RUNNER_TEMP/valystrum-sbom"
+        rm -rf "$OUT_DIR" && mkdir -p "$OUT_DIR"
+
+        # 'auto' runs every generator whose manifest is present; otherwise only
+        # the ecosystems named in the input.
+        want() {
+          [ "$ECOSYSTEM" = "auto" ] && return 0
+          case " $ECOSYSTEM " in *" $1 "*) return 0 ;; *) return 1 ;; esac
+        }
+
+        if want npm && [ -f package-lock.json ]; then
+          echo "::group::CycloneDX — npm"
+          # cyclonedx-npm walks the INSTALLED tree, not just the lockfile:
+          # the workflow must run `npm ci` before this action.
+          npx --yes @cyclonedx/cyclonedx-npm \
+            --output-format JSON --output-file "$OUT_DIR/npm.cdx.json"
+          echo "::endgroup::"
+        fi
+
+        if want python; then
+          PY_SUBCOMMAND=""
+          if   [ -f poetry.lock ];      then PY_SUBCOMMAND="poetry"
+          elif [ -f Pipfile.lock ];     then PY_SUBCOMMAND="pipenv"
+          elif [ -f requirements.txt ]; then PY_SUBCOMMAND="requirements"
+          fi
+          if [ -n "$PY_SUBCOMMAND" ]; then
+            echo "::group::CycloneDX — python ($PY_SUBCOMMAND)"
+            # Console script (cyclonedx-py) differs from the package name, so pipx needs --spec.
+            pipx run --spec cyclonedx-bom cyclonedx-py "$PY_SUBCOMMAND" \
+              --output-format JSON --outfile "$OUT_DIR/python.cdx.json" .
+            echo "::endgroup::"
+          fi
+        fi
+
+        if want go && [ -f go.mod ]; then
+          echo "::group::CycloneDX — go"
+          go run github.com/CycloneDX/cyclonedx-gomod/cmd/cyclonedx-gomod@latest \
+            mod -json -output "$OUT_DIR/go.cdx.json" .
+          echo "::endgroup::"
+        fi
+
+        if want maven && [ -f pom.xml ]; then
+          echo "::group::CycloneDX — maven"
+          mvn -B -q org.cyclonedx:cyclonedx-maven-plugin:makeAggregateBom \
+            -DoutputFormat=json -DoutputName=bom
+          cp target/bom.json "$OUT_DIR/maven.cdx.json"
+          echo "::endgroup::"
+        fi
+
+        shopt -s nullglob
+        BOMS=("$OUT_DIR"/*.cdx.json)
+        if [ "${#BOMS[@]}" -eq 0 ]; then
+          echo "::error::No supported manifest found under '$SCAN_PATH'. Supported: package-lock.json (npm), requirements.txt / poetry.lock / Pipfile.lock (python), go.mod (go), pom.xml (maven)."
+          exit 1
+        fi
+
+        if [ "${#BOMS[@]}" -eq 1 ]; then
+          SBOM="${BOMS[0]}"
+        else
+          # ponytail: multi-ecosystem repos get a components-only merge (dedup by
+          # purl) rather than a full cyclonedx-cli merge — the ingest endpoint reads
+          # name/version/purl/licenses and nothing else. Swap in `cyclonedx merge`
+          # if the full document (dependency graph, per-tool metadata) is ever needed.
+          SBOM="$OUT_DIR/merged.cdx.json"
+          jq -s '{
+            bomFormat: "CycloneDX",
+            specVersion: (.[0].specVersion // "1.5"),
+            version: 1,
+            components: (map(.components // []) | add
+                         | unique_by(.purl // (.name + "@" + .version)))
+          }' "${BOMS[@]}" > "$SBOM"
+        fi
+
+        COUNT=$(jq '(.components // []) | length' "$SBOM")
+        echo "CycloneDX $(jq -r '.specVersion // "?"' "$SBOM") — $COUNT components from ${#BOMS[@]} generator(s)."
+        echo "sbom-path=$SBOM"        >> "$GITHUB_OUTPUT"
+        echo "component-count=$COUNT" >> "$GITHUB_OUTPUT"
+
+    - id: upload
+      name: Ingest into Valystrum
+      shell: bash
+      env:
+        SBOM: ${{ steps.generate.outputs.sbom-path }}
+        COUNT: ${{ steps.generate.outputs.component-count }}
+        INGEST_URL: ${{ inputs.ingest-url }}
+        INGEST_SECRET: ${{ inputs.ingest-secret }}
+        SOURCE_INPUT: ${{ inputs.source }}
+      run: |
+        set -euo pipefail
+
+        if [ -z "$INGEST_SECRET" ]; then
+          echo "::error::ingest-secret is empty. Check the repository secret name in your workflow."
+          exit 1
+        fi
+        if [ "$COUNT" -eq 0 ]; then
+          echo "::error::The generated SBOM has 0 components — nothing to ingest. Ensure dependencies are installed (e.g. 'npm ci') before this action."
+          exit 1
+        fi
+
+        SOURCE="${SOURCE_INPUT:-}"
+        [ -z "$SOURCE" ] && SOURCE="$GITHUB_REPOSITORY"
+
+        PAYLOAD="$RUNNER_TEMP/valystrum-sbom-payload.json"
+        RESPONSE="$RUNNER_TEMP/valystrum-sbom-response.json"
+        jq -c --arg source "$SOURCE" '{source: $source, sbom: .}' "$SBOM" > "$PAYLOAD"
+
+        # HMAC-SHA256 over the exact bytes curl sends (--data-binary is verbatim).
+        SIGNATURE=$(openssl dgst -sha256 -hmac "$INGEST_SECRET" "$PAYLOAD" | awk '{print $NF}')
+
+        # Retries are safe: ingest upserts on (org, name, version, source).
+        CODE=$(curl -sS --retry 3 --retry-all-errors \
+          -o "$RESPONSE" -w '%{http_code}' \
+          -X POST "$INGEST_URL" \
+          -H 'content-type: application/json' \
+          -H "x-cs-signature: sha256=$SIGNATURE" \
+          --data-binary @"$PAYLOAD")
+
+        if [ "$CODE" != "201" ] && [ "$CODE" != "200" ]; then
+          echo "::error::Valystrum ingest failed (HTTP $CODE): $(head -c 500 "$RESPONSE")"
+          exit 1
+        fi
+
+        INGESTED=$(jq -r '.data.ingested // 0' "$RESPONSE")
+        echo "components=$INGESTED" >> "$GITHUB_OUTPUT"
+        echo "Ingested $INGESTED components into Valystrum as source '$SOURCE'."
+        echo "### Valystrum SBOM" >> "$GITHUB_STEP_SUMMARY"
+        echo "Ingested **$INGESTED** components as source \`$SOURCE\`." >> "$GITHUB_STEP_SUMMARY"

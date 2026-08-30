@@ -1,0 +1,31 @@
+# Copy to .github/workflows/sbom.yml in your repository.
+name: sbom
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "0 6 * * 1"   # refresh the inventory weekly, so it stays true between releases
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sbom:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # The CycloneDX generators walk the INSTALLED dependency tree, not the
+      # lockfile alone. Install first, or the SBOM comes out empty.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+
+      - uses: valystrum/sbom-action@v1
+        with:
+          ingest-url: https://app.valystrum.io/api/v1/acme/sbom/ingest
+          ingest-secret: ${{ secrets.VALYSTRUM_CI_SECRET }}
