@@ -28,4 +28,4 @@ jobs:
       - uses: valystrum/sbom-action@v1
         with:
           ingest-url: https://app.valystrum.io/api/v1/acme/sbom/ingest
-          ingest-secret: ${{ secrets.VALYSTRUM_CI_SECRET }}
+          ingest-secret: ${{ secrets.CS_WEBHOOK_SECRET }}

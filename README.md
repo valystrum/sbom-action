@@ -11,7 +11,7 @@ one step, one repository secret, HMAC-signed.
 - uses: valystrum/sbom-action@v1
   with:
     ingest-url: https://app.valystrum.io/api/v1/<org>/sbom/ingest
-    ingest-secret: ${{ secrets.VALYSTRUM_CI_SECRET }}
+    ingest-secret: ${{ secrets.CS_WEBHOOK_SECRET }}
 ```
 
 ## Setup
@@ -29,7 +29,7 @@ does not rotate it unless you pass `{"regenerateSecret": true}` — which would 
 pipeline still signing with the old key.
 
 **2. Add it as a repository secret** — `Settings → Secrets and variables → Actions` —
-named `VALYSTRUM_CI_SECRET`.
+named `CS_WEBHOOK_SECRET`.
 
 **3. Copy [`examples/sbom.yml`](examples/sbom.yml)** to `.github/workflows/sbom.yml` and replace
 `acme` in the `ingest-url` with your org slug.
@@ -99,6 +99,7 @@ SHA rather than `@v1`.
 |---|---|
 | `No supported manifest found` | No recognised manifest under `path` — check `path`, or that `actions/checkout` ran |
 | `SBOM has 0 components` | Dependencies were not installed before the action |
+| `npm-ls exited with errors` | `node_modules` has extraneous/invalid packages. The action passes `--ignore-npm-errors`; if you see this, you are on an older tag — re-pin to `@v1` |
 | HTTP 401 `Pipeline not configured` | Step 1 was never run for this org |
-| HTTP 401 `Invalid signature` | Wrong or rotated secret in `VALYSTRUM_CI_SECRET` |
+| HTTP 401 `Invalid signature` | Wrong or rotated secret in `CS_WEBHOOK_SECRET` |
 | HTTP 413 | SBOM over 8 MB — narrow `path`, or split the workflow per module |

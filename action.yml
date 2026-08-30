@@ -58,7 +58,11 @@ runs:
           echo "::group::CycloneDX — npm"
           # cyclonedx-npm walks the INSTALLED tree, not just the lockfile:
           # the workflow must run `npm ci` before this action.
+          # --ignore-npm-errors: `npm ls` exits non-zero on extraneous/invalid
+          # packages (optional native deps, peer mismatches). Those are still
+          # real installed components, so report them instead of failing.
           npx --yes @cyclonedx/cyclonedx-npm \
+            --ignore-npm-errors \
             --output-format JSON --output-file "$OUT_DIR/npm.cdx.json"
           echo "::endgroup::"
         fi
