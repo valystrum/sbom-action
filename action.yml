@@ -22,6 +22,9 @@ inputs:
   source:
     description: "Label the components are grouped under in the Valystrum SBOM inventory. Defaults to the repository name."
     default: ""
+  asset:
+    description: "Name (or hostname) of the Valystrum Asset these components belong to. Links the SBOM to that asset and its service. Falls back to an exact match on the source label; components that match nothing stay unlinked."
+    default: ""
 
 outputs:
   sbom-path:
@@ -135,6 +138,7 @@ runs:
         INGEST_URL: ${{ inputs.ingest-url }}
         INGEST_SECRET: ${{ inputs.ingest-secret }}
         SOURCE_INPUT: ${{ inputs.source }}
+        ASSET_INPUT: ${{ inputs.asset }}
       run: |
         set -euo pipefail
 
@@ -152,7 +156,7 @@ runs:
 
         PAYLOAD="$RUNNER_TEMP/valystrum-sbom-payload.json"
         RESPONSE="$RUNNER_TEMP/valystrum-sbom-response.json"
-        jq -c --arg source "$SOURCE" '{source: $source, sbom: .}' "$SBOM" > "$PAYLOAD"
+        jq -c --arg source "$SOURCE" --arg asset "$ASSET_INPUT"           '{source: $source, sbom: .} + (if $asset == "" then {} else {assetRef: $asset} end)'           "$SBOM" > "$PAYLOAD"
 
         # HMAC-SHA256 over the exact bytes curl sends (--data-binary is verbatim).
         SIGNATURE=$(openssl dgst -sha256 -hmac "$INGEST_SECRET" "$PAYLOAD" | awk '{print $NF}')

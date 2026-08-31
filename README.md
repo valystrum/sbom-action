@@ -43,6 +43,7 @@ named `CS_WEBHOOK_SECRET`.
 | `path` | no | `.` | Directory to scan for manifests |
 | `ecosystem` | no | `auto` | `auto`, or a space-separated subset of `npm python go maven` |
 | `source` | no | repo name | Label the components are grouped under in the inventory |
+| `asset` | no | — | Valystrum Asset name/hostname these components belong to (see [Linking to an asset](#linking-to-an-asset)) |
 
 ## Outputs
 
@@ -73,10 +74,30 @@ rather than reporting an empty success.
 When more than one ecosystem is detected, the per-tool documents are merged into a single
 component list, deduplicated by `purl`.
 
+## Linking to an asset
+
+License and vulnerability findings are far more useful when they name the thing that
+ships the dependency. Pass `asset` with the name (or hostname) of the Valystrum Asset:
+
+```yaml
+- uses: valystrum/sbom-action@v1
+  with:
+    ingest-url: https://app.valystrum.io/api/v1/acme/sbom/ingest
+    ingest-secret: ${{ secrets.CS_WEBHOOK_SECRET }}
+    asset: Checkout API
+```
+
+Without it, Valystrum tries an exact match of the `source` label against your asset
+names. Anything that matches nothing stays unlinked — the components are still
+inventoried and still scored, they just are not attached to a guessed asset.
+
+When an asset resolves, its components are linked to that asset and to the service
+the asset belongs to, and both links appear as edges on the security graph.
+
 ## What gets sent
 
 ```json
-{ "source": "acme/web-api", "sbom": { "bomFormat": "CycloneDX", "components": [ … ] } }
+{ "source": "acme/web-api", "assetRef": "Checkout API", "sbom": { "bomFormat": "CycloneDX", "components": [ … ] } }
 ```
 
 POSTed to `ingest-url` with `X-CS-Signature: sha256=<hex>` — HMAC-SHA256 of the raw request
@@ -86,6 +107,12 @@ SBOM ingest and nothing else: it cannot read tenant data.
 Valystrum keeps `name`, `version`, `purl`-derived ecosystem and license per component. Ingest
 upserts on `(org, name, version, source)`, so re-running a workflow is idempotent and retries
 are safe.
+
+Each declared license is resolved to an SPDX id and classified (permissive, weak/strong/network
+copyleft, proprietary, or unknown). Licenses your organization's policy flags raise a Finding —
+one per repository per license, not one per package — which flows into the risk register and
+remediation like any other finding. An unrecognised license is treated as high risk rather than
+waved through, so it surfaces for a decision.
 
 ## Pinning
 
