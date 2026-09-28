@@ -11,7 +11,7 @@ inputs:
     description: "Valystrum SBOM ingest URL, e.g. https://app.valystrum.io/api/v1/<org>/sbom/ingest"
     required: true
   ingest-secret:
-    description: "Org CI secret (cs_wh_…) from POST /api/v1/<org>/pipeline/config. The same secret the IaC pipeline action uses. Store it as a repository secret."
+    description: "Repository CI secret (cs_wh_…) from POST /api/v1/<org>/pipeline/config, issued for the repository named by source. The same secret the pipeline action uses. Store it as a repository secret."
     required: true
   path:
     description: "Directory to scan for manifests."
@@ -158,19 +158,29 @@ runs:
         RESPONSE="$RUNNER_TEMP/valystrum-sbom-response.json"
         jq -c --arg source "$SOURCE" --arg asset "$ASSET_INPUT"           '{source: $source, sbom: .} + (if $asset == "" then {} else {assetRef: $asset} end)'           "$SBOM" > "$PAYLOAD"
 
-        # HMAC-SHA256 over the exact bytes curl sends (--data-binary is verbatim).
-        SIGNATURE=$(openssl dgst -sha256 -hmac "$INGEST_SECRET" "$PAYLOAD" | awk '{print $NF}')
-
+        # Stamped HMAC-SHA256 (ADR-0155): the digest covers "<unix seconds>.<body>",
+        # over the exact bytes curl sends (--data-binary is verbatim). The platform
+        # accepts a stamp within five minutes and once, so every attempt signs
+        # afresh: a resent signature is refused as already used. The pause between
+        # attempts is at least a second, so each attempt carries a new stamp.
         # Retries are safe: ingest upserts on (org, name, version, source).
-        CODE=$(curl -sS --retry 3 --retry-all-errors \
-          -o "$RESPONSE" -w '%{http_code}' \
-          -X POST "$INGEST_URL" \
-          -H 'content-type: application/json' \
-          -H "x-cs-signature: sha256=$SIGNATURE" \
-          --data-binary @"$PAYLOAD")
+        for ATTEMPT in 1 2 3 4; do
+          : > "$RESPONSE"  # curl leaves -o untouched when nothing answers: no earlier attempt's body in the error
+          T=$(date +%s)
+          SIGNATURE=$( { printf '%s.' "$T"; cat "$PAYLOAD"; } | openssl dgst -sha256 -hmac "$INGEST_SECRET" | awk '{print $NF}')
+          CODE=$(curl -sS \
+            -o "$RESPONSE" -w '%{http_code}' \
+            -X POST "$INGEST_URL" \
+            -H 'content-type: application/json' \
+            -H "x-cs-signature: t=$T,v1=$SIGNATURE" \
+            --data-binary @"$PAYLOAD") || CODE="000"
+          # Retried as curl's own retry did: no answer, 408, 429 and 5xx.
+          case "$CODE" in 000|408|429|5??) ;; *) break ;; esac
+          if [ "$ATTEMPT" -lt 4 ]; then sleep $((1 << (ATTEMPT - 1))); fi
+        done
 
         if [ "$CODE" != "201" ] && [ "$CODE" != "200" ]; then
-          echo "::error::Valystrum ingest failed (HTTP $CODE): $(head -c 500 "$RESPONSE")"
+          echo "::error::Valystrum ingest failed (HTTP $CODE): $(head -c 500 "$RESPONSE" 2>/dev/null)"
           exit 1
         fi
 
